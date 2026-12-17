@@ -1085,7 +1085,10 @@ class CameraWorker(QThread):
                 raise OSError("no se pudo codificar la imagen")
             path.write_bytes(encoded.tobytes())
         except OSError as exc:
-            self.error.emit(f"No se pudo guardar la foto: {exc}")
+            self.error.emit(
+                f"No se pudo guardar la foto en {folder}: {exc}. "
+                "Elige otra carpeta con «Cambiar carpeta…»."
+            )
             return
         self.photo_saved.emit(str(path.resolve()))
 
