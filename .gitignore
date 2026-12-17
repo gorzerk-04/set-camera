@@ -1,0 +1,14 @@
+# Entorno virtual y cachés
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Salida de PyInstaller
+build/
+dist/
+
+# Datos locales del usuario
+capturas/
+webcam_config.json
