@@ -116,6 +116,11 @@ QPushButton:pressed {{
     color: {TEXT};
     border-color: {HOT};
 }}
+QPushButton#small {{
+    font-size: 9pt;
+    padding: 3px 8px;
+    border-color: {DARK_RED};
+}}
 QPushButton:disabled {{
     background: {PANEL};
     color: {TEXT_MUTED};

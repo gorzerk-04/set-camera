@@ -6,11 +6,12 @@ import platform
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QTimer, Slot
-from PySide6.QtGui import QCloseEvent, QImage, QPixmap
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Slot
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -36,12 +37,14 @@ from app.camera import (
     format_value,
 )
 from app.config import (
-    DEFAULT_CONFIG_PATH,
+    AppPaths,
     CameraSettings,
     ConfigError,
     camera_key,
     is_valid_fourcc,
+    load_app_settings,
     load_camera_settings,
+    save_app_settings,
     save_camera_settings,
 )
 from app.style import (
@@ -71,7 +74,8 @@ CODEC_OPTIONS: list[tuple[str, str | None]] = [
     ("MJPG", "MJPG"),
     ("YUY2", "YUY2"),
 ]
-CAPTURE_DIR = Path("capturas")
+# Ancho máximo (px) de la ruta de capturas mostrada; se elide por el centro.
+CAPTURE_LABEL_WIDTH = 380
 # Tiempo tras mover un control durante el que no se resincroniza con get().
 USER_EDIT_GRACE = 1.5
 # Espera máxima total por los hilos al cerrar la ventana.
@@ -152,13 +156,29 @@ def frames_stalled(
 class MainWindow(QMainWindow):
     """Ventana de la aplicación."""
 
-    def __init__(self, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+    def __init__(self, config_path: Path | None = None, paths: AppPaths | None = None) -> None:
+        """Crea la ventana.
+
+        ``paths`` fija dónde se guardan configuración, ajustes y fotos (por
+        defecto, las rutas estándar del sistema). Si solo se da ``config_path``
+        (pruebas), todas las rutas se colocan en su carpeta.
+        """
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
         self.setStyleSheet(STYLESHEET)
         self.resize(1200, 720)
 
-        self._config_path = config_path
+        if paths is None:
+            if config_path is not None:
+                paths = AppPaths.in_folder(config_path.parent, config_path.name)
+            else:
+                paths = AppPaths.default()
+        self._paths = paths
+        self._config_path = paths.config_path
+        app_settings, settings_warning = load_app_settings(paths.settings_path)
+        self._app_settings = app_settings
+        saved_dir = app_settings.capture_dir
+        self._capture_dir = Path(saved_dir) if saved_dir else paths.default_capture_dir
         self._backends = available_backends()
         self._specs = default_specs()
         self._worker: CameraWorker | None = None
@@ -209,6 +229,8 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._set_camera_widgets_enabled(False)
+        if settings_warning:
+            self._show_status(settings_warning, error=True)
         QTimer.singleShot(0, self._scan_cameras)
 
     # ------------------------------------------------------------------ UI
@@ -307,6 +329,8 @@ class MainWindow(QMainWindow):
         self._save_button.clicked.connect(self._save_config)
         self._load_button = QPushButton("Cargar configuración")
         self._load_button.clicked.connect(self._load_config)
+        for button in (self._save_button, self._load_button):
+            button.setToolTip(f"Archivo: {self._config_path}")
         for button in (
             self._driver_button,
             self._reset_button,
@@ -315,6 +339,26 @@ class MainWindow(QMainWindow):
             self._load_button,
         ):
             actions.addWidget(button)
+
+        # Carpeta de capturas: ruta actual, cambiarla y abrirla.
+        actions.addWidget(QLabel("Carpeta de capturas:"))
+        self._capture_label = QLabel()
+        self._capture_label.setMaximumWidth(CAPTURE_LABEL_WIDTH)
+        actions.addWidget(self._capture_label)
+        folder_row = QHBoxLayout()
+        change_button = QPushButton("Cambiar carpeta…")
+        change_button.clicked.connect(self._choose_capture_dir)
+        open_button = QPushButton("Abrir carpeta")
+        open_button.clicked.connect(self._open_capture_dir)
+        folder_row.addWidget(change_button)
+        folder_row.addWidget(open_button)
+        actions.addLayout(folder_row)
+        config_folder_button = QPushButton("Abrir carpeta de configuración")
+        config_folder_button.setObjectName("small")
+        config_folder_button.setToolTip(str(self._config_path.parent))
+        config_folder_button.clicked.connect(self._open_config_dir)
+        actions.addWidget(config_folder_button)
+        self._show_capture_dir()
         panel_layout.addWidget(actions_box)
         panel_layout.addStretch(1)
 
@@ -878,7 +922,54 @@ class MainWindow(QMainWindow):
     @Slot()
     def _capture_photo(self) -> None:
         if self._worker is not None:
-            self._worker.capture_photo(CAPTURE_DIR)
+            self._worker.capture_photo(self._capture_dir)
+
+    def _show_capture_dir(self) -> None:
+        """Muestra la carpeta de capturas, elidida por el centro si es larga."""
+        full = str(self._capture_dir)
+        metrics = self._capture_label.fontMetrics()
+        self._capture_label.setText(
+            metrics.elidedText(full, Qt.TextElideMode.ElideMiddle, CAPTURE_LABEL_WIDTH)
+        )
+        self._capture_label.setToolTip(full)
+
+    @Slot()
+    def _choose_capture_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self, "Carpeta de capturas", str(self._capture_dir)
+        )
+        if not folder:
+            return
+        self._capture_dir = Path(folder)
+        self._app_settings.capture_dir = str(self._capture_dir)
+        self._show_capture_dir()
+        try:
+            save_app_settings(self._app_settings, self._paths.settings_path)
+        except ConfigError as exc:
+            self._show_status(f"La carpeta se usará en esta sesión, pero {exc}", error=True)
+            return
+        self._show_status(f"Las fotos se guardarán en {self._capture_dir}")
+
+    @Slot()
+    def _open_capture_dir(self) -> None:
+        self._open_folder(self._capture_dir, "de capturas")
+
+    @Slot()
+    def _open_config_dir(self) -> None:
+        self._open_folder(self._config_path.parent, "de configuración")
+
+    def _open_folder(self, folder: Path, description: str) -> None:
+        """Crea la carpeta si no existe y la abre en el explorador del sistema."""
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            hint = " Elige otra con «Cambiar carpeta…»." if description == "de capturas" else ""
+            self._show_status(
+                f"No se pudo crear la carpeta {description} {folder}: {exc}.{hint}", error=True
+            )
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self._show_status(f"No se pudo abrir la carpeta {folder}.", error=True)
 
     def _config_key(self) -> str | None:
         if self._info is None:
@@ -900,7 +991,7 @@ class MainWindow(QMainWindow):
             width or None, height or None, fps or None, controls, self._restorable_fourcc()
         )
         try:
-            save_camera_settings(key, settings, self._config_path)
+            save_camera_settings(key, settings, self._config_path, self._paths.legacy_config_path)
         except ConfigError as exc:
             self._show_status(str(exc), error=True)
             return
@@ -912,7 +1003,7 @@ class MainWindow(QMainWindow):
         if key is None or self._worker is None:
             return
         try:
-            settings = load_camera_settings(key, self._config_path)
+            settings = load_camera_settings(key, self._config_path, self._paths.legacy_config_path)
         except ConfigError as exc:
             self._show_status(str(exc), error=True)
             return

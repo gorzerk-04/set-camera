@@ -11,7 +11,10 @@ from app.ui import MainWindow
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("Webcam Config")
+    # Sin organización: la carpeta de datos queda en %APPDATA%/webcam-config
+    # (y no en %APPDATA%/<org>/<app>).
+    app.setOrganizationName("")
+    app.setApplicationName("webcam-config")
     window = MainWindow()
     window.show()
     return app.exec()

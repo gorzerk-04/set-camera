@@ -1,4 +1,12 @@
-"""Persistencia en JSON de la configuración de cada cámara.
+"""Persistencia en JSON: configuración de cada cámara, ajustes de la app y rutas.
+
+Rutas por defecto (``AppPaths.default``):
+
+- ``webcam_config.json`` y ``app_settings.json`` en la carpeta de datos de la
+  app (``QStandardPaths.AppDataLocation``; en Windows ``%APPDATA%\\webcam-config``).
+- Fotos en ``<Imágenes>/Webcam Config``.
+- Lectura de respaldo: ``./webcam_config.json`` del directorio de trabajo
+  (versiones anteriores), solo si aún no existe el de la carpeta de datos.
 
 Formato del archivo::
 
@@ -12,6 +20,7 @@ Formato del archivo::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
@@ -19,7 +28,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CONFIG_PATH = Path("webcam_config.json")
+from PySide6.QtCore import QStandardPaths
+
+CONFIG_FILE_NAME = "webcam_config.json"
+APP_SETTINGS_FILE_NAME = "app_settings.json"
+CAPTURE_FOLDER_NAME = "Webcam Config"
+# Archivo de las versiones anteriores, relativo al directorio de trabajo.
+LEGACY_CONFIG_PATH = Path(CONFIG_FILE_NAME)
+# Solo para pruebas: si existe, sustituye la carpeta de datos y la de imágenes.
+HOME_OVERRIDE_ENV = "WEBCAM_CONFIG_HOME"
 
 
 class ConfigError(Exception):
@@ -96,6 +113,101 @@ def camera_key(backend_name: str, index: int) -> str:
     return f"{backend_name}:{index}"
 
 
+# --------------------------------------------------------------------------
+# Rutas
+# --------------------------------------------------------------------------
+
+
+def resolve_config_dir(app_data_location: str, home: Path | None = None) -> Path:
+    """Carpeta de configuración a partir de ``AppDataLocation`` (vacía = no hay)."""
+    if app_data_location:
+        return Path(app_data_location)
+    return (home or Path.home()) / ".webcam-config"
+
+
+def resolve_capture_dir(pictures_location: str, home: Path | None = None) -> Path:
+    """Carpeta de fotos por defecto: ``<Imágenes>/Webcam Config``.
+
+    Si ``PicturesLocation`` está vacía, usa ``~/Pictures/Webcam Config``.
+    """
+    pictures = Path(pictures_location) if pictures_location else (home or Path.home()) / "Pictures"
+    return pictures / CAPTURE_FOLDER_NAME
+
+
+@dataclass(frozen=True)
+class AppPaths:
+    """Rutas de los archivos que guarda la app. Nada se crea hasta guardar algo."""
+
+    config_path: Path
+    settings_path: Path
+    default_capture_dir: Path
+    legacy_config_path: Path | None = None
+
+    @classmethod
+    def in_folder(cls, folder: Path, config_name: str = CONFIG_FILE_NAME) -> AppPaths:
+        """Todas las rutas dentro de ``folder`` (pruebas), sin respaldo antiguo."""
+        return cls(
+            folder / config_name,
+            folder / APP_SETTINGS_FILE_NAME,
+            folder / CAPTURE_FOLDER_NAME,
+        )
+
+    @classmethod
+    def default(cls) -> AppPaths:
+        """Rutas estándar del sistema (requiere el nombre de la app ya fijado en Qt).
+
+        La variable de entorno ``WEBCAM_CONFIG_HOME`` (solo para pruebas) las
+        redirige todas a esa carpeta.
+        """
+        override = os.environ.get(HOME_OVERRIDE_ENV)
+        if override:
+            return cls.in_folder(Path(override))
+        location = QStandardPaths.StandardLocation
+        app_data = QStandardPaths.writableLocation(location.AppDataLocation)
+        pictures = QStandardPaths.writableLocation(location.PicturesLocation)
+        config_dir = resolve_config_dir(app_data)
+        capture_dir = resolve_capture_dir(pictures)
+        return cls(
+            config_dir / CONFIG_FILE_NAME,
+            config_dir / APP_SETTINGS_FILE_NAME,
+            capture_dir,
+            LEGACY_CONFIG_PATH,
+        )
+
+
+# --------------------------------------------------------------------------
+# Lectura y escritura
+# --------------------------------------------------------------------------
+
+
+def _source(path: Path, fallback: Path | None) -> Path:
+    """``path`` si existe; si no, el archivo antiguo ``fallback`` si existe."""
+    path = Path(path)
+    if not path.exists() and fallback is not None and Path(fallback).exists():
+        return Path(fallback)
+    return path
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Escribe en un temporal y lo renombra para no dejar el JSON a medias.
+
+    Si algo falla, borra el temporal y lanza ``ConfigError``.
+    """
+    path = Path(path)
+    temp_name: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+        os.replace(temp_name, path)
+    except (OSError, TypeError, ValueError) as exc:
+        if temp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
+        raise ConfigError(f"No se pudo guardar {path}: {exc}") from exc
+
+
 def _read_raw(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -108,10 +220,14 @@ def _read_raw(path: Path) -> dict[str, Any]:
     return data
 
 
-def load_all(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, CameraSettings]:
-    """Carga la configuración de todas las cámaras (entradas inválidas se omiten)."""
+def load_all(path: Path, fallback: Path | None = None) -> dict[str, CameraSettings]:
+    """Carga la configuración de todas las cámaras (entradas inválidas se omiten).
+
+    Si ``path`` no existe se lee ``fallback`` (archivo de versiones
+    anteriores); si tampoco existe, devuelve ``{}``.
+    """
     result: dict[str, CameraSettings] = {}
-    for key, value in _read_raw(path).items():
+    for key, value in _read_raw(_source(path, fallback)).items():
         try:
             result[key] = CameraSettings.from_dict(value)
         except ConfigError:
@@ -119,27 +235,68 @@ def load_all(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, CameraSettings]:
     return result
 
 
-def load_camera_settings(key: str, path: Path = DEFAULT_CONFIG_PATH) -> CameraSettings | None:
+def load_camera_settings(
+    key: str, path: Path, fallback: Path | None = None
+) -> CameraSettings | None:
     """Configuración guardada de una cámara, o ``None`` si no hay."""
-    return load_all(path).get(key)
+    return load_all(path, fallback).get(key)
 
 
 def save_camera_settings(
-    key: str, settings: CameraSettings, path: Path = DEFAULT_CONFIG_PATH
+    key: str, settings: CameraSettings, path: Path, fallback: Path | None = None
 ) -> None:
     """Guarda la configuración de una cámara sin tocar las de las demás.
 
-    Escribe en un archivo temporal y lo renombra para no dejar el JSON a
-    medias si algo falla.
+    Siempre escribe en ``path`` (de forma atómica). Si ``path`` aún no existe,
+    parte de las cámaras de ``fallback`` (archivo antiguo), que no se modifica;
+    si el antiguo es ilegible se ignora y se parte de ``{}``. Un ``path``
+    existente pero ilegible sigue dando ``ConfigError`` (no se pisa).
     """
-    data = _read_raw(path)
-    data[key] = settings.to_dict()
-    path = Path(path)
+    source = _source(path, fallback)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".json")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
-        os.replace(temp_name, path)
-    except OSError as exc:
-        raise ConfigError(f"No se pudo guardar {path}: {exc}") from exc
+        data = _read_raw(source)
+    except ConfigError:
+        if source == Path(path):
+            raise
+        data = {}
+    data[key] = settings.to_dict()
+    _write_json_atomic(path, data)
+
+
+# --------------------------------------------------------------------------
+# Ajustes de la app (app_settings.json)
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class AppSettings:
+    """Ajustes de la app que se recuerdan entre sesiones."""
+
+    capture_dir: str | None = None  # None = carpeta de fotos por defecto
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"capture_dir": self.capture_dir}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AppSettings:
+        """Crea los ajustes ignorando campos ausentes o de tipo incorrecto."""
+        capture_dir = data.get("capture_dir")
+        return cls(capture_dir if isinstance(capture_dir, str) and capture_dir else None)
+
+
+def load_app_settings(path: Path) -> tuple[AppSettings, str | None]:
+    """Lee los ajustes de la app; nunca falla.
+
+    Devuelve ``(ajustes, aviso)``. Si el archivo no existe, los valores por
+    defecto sin aviso; si está dañado, los valores por defecto y un aviso.
+    """
+    try:
+        data = _read_raw(path)
+    except ConfigError as exc:
+        return AppSettings(), f"{exc} Se usan los ajustes por defecto."
+    return AppSettings.from_dict(data), None
+
+
+def save_app_settings(settings: AppSettings, path: Path) -> None:
+    """Guarda los ajustes de la app de forma atómica (``ConfigError`` si falla)."""
+    _write_json_atomic(path, settings.to_dict())

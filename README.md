@@ -29,8 +29,9 @@ una webcam y permite ajustar sus parámetros mientras está abierta.
     línea de estado y el combo muestra el que usa de verdad.
 - Botones: **Abrir panel del driver** (solo Windows, `CAP_PROP_SETTINGS`; funciona con
   DirectShow), **Restablecer valores por defecto** (los leídos al abrir la cámara),
-  **Capturar foto** (PNG en `./capturas/`), **Guardar/Cargar configuración**.
-- La configuración de cada cámara se guarda en `./webcam_config.json`, con la clave
+  **Capturar foto** (PNG en la carpeta de capturas, ver *Dónde se guardan los
+  archivos*), **Guardar/Cargar configuración**.
+- La configuración de cada cámara se guarda en `webcam_config.json`, con la clave
   `"<backend>:<índice>"`. El campo `"fourcc"` (p. ej. `"MJPG"`) es opcional: los
   archivos antiguos que no lo tienen siguen cargando, y un valor que no sean 4
   caracteres ASCII se ignora. La reconexión automática también restaura el códec.
@@ -82,6 +83,35 @@ una webcam y permite ajustar sus parámetros mientras está abierta.
   escaneo o la apertura siguen igualmente; ese hilo se conserva hasta que termine.
   En ese caso abrir o detectar el mismo índice puede fallar: espera unos segundos y
   vuelve a pulsar **Buscar cámaras**.
+
+## Dónde se guardan los archivos
+
+Las rutas no dependen del directorio desde el que se lanza la app, así que el
+ejecutable se puede llevar a otro PC:
+
+| Qué | Ruta por defecto en Windows | Cómo cambiarla |
+|-----|-----------------------------|----------------|
+| Configuración de cámaras (`webcam_config.json`) | `%APPDATA%\webcam-config\` | No se cambia; botón **Abrir carpeta de configuración** |
+| Ajustes de la app (`app_settings.json`) | `%APPDATA%\webcam-config\` | Se escribe solo al cambiar la carpeta de capturas |
+| Fotos | `Imágenes\Webcam Config` | Botones **Cambiar carpeta…** y **Abrir carpeta** del grupo Acciones |
+
+- Las rutas salen de `QStandardPaths`: `AppDataLocation` para la configuración y
+  `PicturesLocation` para las fotos. En Linux y macOS son las carpetas equivalentes
+  del sistema. Si el sistema no informa la carpeta de imágenes, se usa
+  `~/Pictures/Webcam Config`.
+- Las carpetas solo se crean al guardar algo, no al arrancar.
+- La carpeta de capturas elegida se recuerda en `app_settings.json`, sin usar el
+  registro. Si ese archivo está dañado, la app avisa y vuelve a la carpeta por
+  defecto.
+- Si la carpeta de capturas ya no existe (p. ej. un USB que ya no está), al capturar
+  se intenta crear. Si no se puede, se muestra el error en la ventana con la
+  sugerencia de cambiar la carpeta; la app no se cierra.
+- La ruta del archivo de configuración aparece en el tooltip de **Guardar/Cargar
+  configuración** y en el mensaje al guardar.
+- Compatibilidad con versiones anteriores: si aún no existe la configuración en
+  `%APPDATA%\webcam-config\` pero sí `./webcam_config.json` en el directorio de trabajo, se lee
+  como respaldo. Al guardar se escribe siempre en `%APPDATA%\webcam-config\`, conservando las cámaras
+  del archivo antiguo, que no se borra ni se modifica.
 
 ## Requisitos del sistema
 
@@ -137,8 +167,9 @@ pyinstaller --noconfirm webcam-config.spec
 
 Genera `dist/webcam-config/` con el ejecutable `webcam-config.exe` (o
 `webcam-config` en Linux/macOS). Copia la carpeta completa para distribuirlo.
-`./capturas/` y `webcam_config.json` se crean en el directorio desde el que se
-lanza el ejecutable. PyInstaller no hace compilación cruzada: genera el ejecutable
+La configuración y las fotos no se guardan junto al ejecutable, sino en
+`%APPDATA%\webcam-config\` y en `Imágenes\Webcam Config` (ver *Dónde se guardan los archivos*), así
+que el ejecutable funciona igual desde cualquier carpeta o PC. PyInstaller no hace compilación cruzada: genera el ejecutable
 para el sistema en el que se ejecuta.
 
 ## Rangos de los controles
